@@ -1,0 +1,362 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Interview Proctor</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            background-color: #f4f4f4;
+            color: #333;
+            padding: 10px;
+        }
+        .container {
+            width: 100%;
+            max-width: 1200px;
+            margin: 0 auto;
+        }
+        h1 {
+            text-align: center;
+        }
+        .main-content {
+            display: flex;
+            flex-wrap: wrap;
+        }
+        .video-wrapper {
+            flex: 2;
+            padding: 10px;
+            min-width: 300px;
+        }
+        .report-wrapper {
+            flex: 1;
+            padding: 10px;
+            background-color: #fff;
+            border: 1px solid #ddd;
+            min-width: 280px;
+        }
+        #video-container {
+            position: relative;
+            width: 100%;
+            background-color: #000;
+        }
+        video {
+            width: 100%;
+            display: block;
+        }
+        canvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+        }
+        #controls {
+            text-align: center;
+            padding: 10px;
+        }
+        button {
+            padding: 8px 16px;
+            font-size: 16px;
+            cursor: pointer;
+        }
+        #startButton { background-color: #28a745; color: white; border: none; }
+        #stopButton { background-color: #dc3545; color: white; border: none; }
+
+        #event-log {
+            height: 400px;
+            overflow-y: auto;
+            border: 1px solid #ccc;
+            padding: 8px;
+            background-color: #fafafa;
+        }
+        .log-entry {
+            padding: 5px;
+            border-bottom: 1px solid #eee;
+            font-size: 14px;
+        }
+        #score-box {
+            text-align: center;
+            padding: 15px;
+            background-color: #eef;
+            margin-bottom: 15px;
+        }
+        #score-box p {
+            margin: 0;
+            font-size: 1.2em;
+        }
+        #integrity-score {
+            font-size: 2.5em;
+            font-weight: bold;
+        }
+        #loading-container {
+            height: 480px;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            background-color: #333;
+            color: white;
+        }
+        .loader {
+            border: 5px solid #f3f3f3;
+            border-top: 5px solid #3498db;
+            border-radius: 50%;
+            width: 50px;
+            height: 50px;
+            animation: spin 1s linear infinite;
+        }
+        @keyframes spin {
+            0% { transform: rotate(0deg); }
+            100% { transform: rotate(360deg); }
+        }
+    </style>
+    <!-- TensorFlow.js and models -->
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/blazeface"></script>
+</head>
+<body>
+
+    <div class="container">
+        <h1>Focus & Object Detection System</h1>
+        <div class="main-content">
+            <div class="video-wrapper">
+                <h2>Candidate View</h2>
+                <div id="loading-container">
+                    <div class="loader"></div>
+                    <p id="loading-message" style="margin-left: 10px;">Initializing...</p>
+                </div>
+                <div id="video-container" style="display: none;">
+                    <video id="video" autoplay playsinline muted></video>
+                    <canvas id="canvas"></canvas>
+                </div>
+                <div id="controls">
+                    <button id="startButton" disabled>Start Proctoring</button>
+                    <button id="stopButton" style="display: none;">Stop Proctoring</button>
+                </div>
+            </div>
+
+            <div class="report-wrapper">
+                <h2>Proctoring Report</h2>
+                <div id="score-box">
+                    <p>Integrity Score</p>
+                    <p id="integrity-score">100</p>
+                </div>
+                <h3>Event Log</h3>
+                <div id="event-log">
+                    <p>Events will appear here...</p>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // dom elements
+        const video = document.getElementById('video');
+        const canvas = document.getElementById('canvas');
+        const context = canvas.getContext('2d');
+        const loadingContainer = document.getElementById('loading-container');
+        const loadingMessage = document.getElementById('loading-message');
+        const videoContainer = document.getElementById('video-container');
+        const startButton = document.getElementById('startButton');
+        const stopButton = document.getElementById('stopButton');
+        const eventLog = document.getElementById('event-log');
+        const scoreDisplay = document.getElementById('integrity-score');
+
+        // models and state
+        let objectModel;
+        let faceModel;
+        let proctoringOn = false;
+        let detectionInterval;
+        let mediaRecorder;
+        let recordedChuncks = []; // common typo
+        let integrityScore = 100;
+
+        // timers for focus stuff
+        let noFaceTime = 0;
+        let lookAwayTime = 0;
+        const NO_FACE_LIMIT = 10000; // 10 sec
+        const LOOK_AWAY_LIMIT = 5000; // 5 sec
+        const CHECK_INTERVAL = 1000; // 1 sec
+
+        // --- Init Function ---
+        async function setupCamAndModels() {
+            try {
+                // 1. load object model
+                loadingMessage.innerText = 'Loading Object Model...';
+                objectModel = await cocoSsd.load();
+
+                // 2. load face model
+                loadingMessage.innerText = 'Loading Face Model...';
+                faceModel = await blazeface.load();
+
+                // 3. setup camra
+                loadingMessage.innerText = 'Accessing Camera...';
+                const stream = await navigator.mediaDevices.getUserMedia({
+                    video: true,
+                    audio: true
+                });
+                video.srcObject = stream;
+                video.onloadedmetadata = () => {
+                    video.play();
+                    canvas.width = video.videoWidth;
+                    canvas.height = video.videoHeight;
+                    loadingContainer.style.display = 'none';
+                    videoContainer.style.display = 'block';
+                    startButton.disabled = false;
+                };
+                
+                // mediaRecorder setup
+                mediaRecorder = new MediaRecorder(stream);
+                mediaRecorder.ondataavailable = (e) => {
+                    if (e.data.size > 0) {
+                        recordedChuncks.push(e.data);
+                    }
+                };
+                mediaRecorder.onstop = downloadVideo;
+
+            } catch (err) {
+                console.error("setup failed", err);
+                loadingMessage.innerText = 'Error! Check camra permissions.';
+                alert('Could not start. Do you have a webcam and did you give permission?');
+            }
+        }
+
+        function logEvent(message, deduction) {
+            const time = new Date().toLocaleTimeString();
+            const newLog = document.createElement('div');
+            newLog.className = 'log-entry';
+            newLog.innerHTML = `<strong>${time}:</strong> ${message}`;
+
+            // add new log to the top
+            if (eventLog.firstChild && eventLog.firstChild.tagName !== 'P') {
+                 eventLog.insertBefore(newLog, eventLog.firstChild);
+            } else {
+                 eventLog.innerHTML = ''; // clear initial message
+                 eventLog.appendChild(newLog);
+            }
+
+            // score
+            if (deduction > 0) {
+                integrityScore -= deduction;
+                if (integrityScore < 0) integrityScore = 0;
+                scoreDisplay.innerText = integrityScore;
+            }
+        }
+        
+        // --- Detections ---
+        async function runDetections() {
+            if (!proctoringOn) return;
+
+            context.clearRect(0, 0, canvas.width, canvas.height);
+
+            // 1. object detection
+            const objects = await objectModel.detect(video);
+            // check for forbbiden items
+            const forbidden = ['cell phone', 'book', 'laptop'];
+            objects.forEach(obj => {
+                if (forbidden.includes(obj.class) && obj.score > 0.6) {
+                    logEvent(`Suspicious Item: ${obj.class}`, 5);
+                }
+                // draw box
+                context.strokeStyle = 'red';
+                context.lineWidth = 2;
+                context.strokeRect(obj.bbox[0], obj.bbox[1], obj.bbox[2], obj.bbox[3]);
+            });
+
+            // 2. face detection
+            const faces = await faceModel.estimateFaces(video, false);
+            if (faces.length > 1) {
+                logEvent(`Multiple faces detected.`, 10);
+            }
+
+            if (faces.length === 0) {
+                noFaceTime += CHECK_INTERVAL;
+                if (noFaceTime >= NO_FACE_LIMIT) {
+                    logEvent('No face detected for >10 seconds.', 10);
+                    noFaceTime = 0;
+                }
+            } else {
+                noFaceTime = 0;
+            }
+            
+            // simple check for looking away
+            if (faces.length === 1) {
+                const face = faces[0];
+                const faceCenter = face.topLeft[0] + (face.bottomRight[0] - face.topLeft[0]) / 2;
+                const videoCenter = video.videoWidth / 2;
+                if (Math.abs(faceCenter - videoCenter) > video.videoWidth * 0.2) {
+                    lookAwayTime += CHECK_INTERVAL;
+                    if (lookAwayTime >= LOOK_AWAY_LIMIT) {
+                        logEvent('User looking away for >5 seconds.', 5);
+                        lookAwayTime = 0;
+                    }
+                } else {
+                    lookAwayTime = 0;
+                }
+            } else {
+                 lookAwayTime = 0;
+            }
+
+            // draw face boxes
+            faces.forEach(face => {
+                context.strokeStyle = 'green';
+                context.lineWidth = 2;
+                context.strokeRect(face.topLeft[0], face.topLeft[1], face.bottomRight[0] - face.topLeft[0], face.bottomRight[1] - face.topLeft[1]);
+            });
+        }
+
+
+        // --- Controls ---
+        function start() {
+            proctoringOn = true;
+            integrityScore = 100;
+            scoreDisplay.innerText = integrityScore;
+            eventLog.innerHTML = '<p>Monitoring started...</p>';
+            
+            recordedChuncks = [];
+            mediaRecorder.start();
+
+            detectionInterval = setInterval(runDetections, CHECK_INTERVAL);
+
+            startButton.style.display = 'none';
+            stopButton.style.display = 'inline-block';
+            logEvent('Proctoring sesion started.', 0);
+        }
+
+        function stop() {
+            proctoringOn = false;
+            clearInterval(detectionInterval);
+            
+            mediaRecorder.stop();
+
+            context.clearRect(0, 0, canvas.width, canvas.height);
+            
+            stopButton.style.display = 'none';
+            startButton.style.display = 'inline-block';
+            logEvent('Proctoring sesion stopped.', 0);
+        }
+
+        function downloadVideo() {
+            const blob = new Blob(recordedChuncks, { type: 'video/webm' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.style.display = 'none';
+            a.href = url;
+            a.download = 'recording.webm';
+            document.body.appendChild(a);
+            a.click();
+            setTimeout(() => {
+                document.body.removeChild(a);
+                window.URL.revokeObjectURL(url);
+            }, 100);
+        }
+
+        // event listeners
+        startButton.addEventListener('click', start);
+        stopButton.addEventListener('click', stop);
+        window.addEventListener('load', setupCamAndModels);
+
+    </script>
+</body>
+</html>
+
